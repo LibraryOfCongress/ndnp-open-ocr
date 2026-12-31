@@ -4,6 +4,8 @@ import types
 import tempfile
 from unittest import mock
 
+from PIL import Image
+
 # Provide dummy modules to avoid heavy dependencies during import
 segmenter_dummy = types.ModuleType('ndnp_open_ocr.segmenter')
 segmenter_dummy.segment_page = lambda x: ([], [])
@@ -64,8 +66,8 @@ def test_fix_alto_file_hyphenation():
     os.unlink(tmp.name)
 
 
-def _write_alto(tmp_path, body):
-    alto = tmp_path / 'alto.xml'
+def _write_alto(tmp_path, body, name='alto.xml'):
+    alto = tmp_path / name
     alto.write_text(
         '<alto xmlns="http://www.loc.gov/standards/alto/ns-v3#">'
         '<Layout><Page WIDTH="300" HEIGHT="400"><PrintSpace>'
@@ -73,6 +75,70 @@ def _write_alto(tmp_path, body):
         '</PrintSpace></Page></Layout></alto>'
     )
     return str(alto)
+
+
+def _gap_blocks(tmp_path, full, composite=''):
+    image = tmp_path / 'page.png'
+    Image.new('1', (300, 400)).save(image)
+    proc = AltoProcessor(_write_alto(tmp_path, composite))
+    proc.fill_gaps(_write_alto(tmp_path, f'<TextBlock>{full}</TextBlock>', 'full.xml'), image)
+    return proc.soup.find('PrintSpace').find_all('TextBlock', recursive=False)
+
+
+def _line(word, x, y):
+    return (
+        f'<TextLine><String CONTENT="{word}" HPOS="{x}" VPOS="{y}" '
+        'WIDTH="30" HEIGHT="20" WC="0.95"/></TextLine>'
+    )
+
+
+def test_fill_gaps_groups_nearby_lines_without_spanning_the_column(tmp_path):
+    blocks = _gap_blocks(tmp_path, (
+        _line('first', 10, 20)
+        + _line('right', 180, 20)
+        + _line('second', 12, 45)
+        + _line('last', 10, 350)
+    ))
+
+    # Keep column and line order, including when another column intervenes.
+    assert [[s['CONTENT'] for s in b.find_all('String')] for b in blocks] == [
+        ['first', 'second'], ['last'], ['right']
+    ]
+    assert [(b['VPOS'], b['HEIGHT']) for b in blocks] == [
+        ('20', '45'), ('350', '20'), ('20', '20')
+    ]
+    assert all(s['WC'] == '0.95' for b in blocks for s in b.find_all('String'))
+
+
+def test_fill_gaps_does_not_bridge_an_existing_textblock(tmp_path):
+    composite = (
+        '<ComposedBlock><TextBlock HPOS="10" VPOS="40" WIDTH="30" HEIGHT="18">'
+        '<TextLine><String CONTENT="body" HPOS="10" VPOS="43" WIDTH="30" HEIGHT="12"/>'
+        '</TextLine></TextBlock></ComposedBlock>'
+    )
+    blocks = _gap_blocks(tmp_path, _line('top', 10, 20) + _line('bottom', 10, 58), composite)
+    assert [(b['VPOS'], b['HEIGHT']) for b in blocks] == [('20', '20'), ('58', '20')]
+
+
+def test_fill_gaps_separates_disjoint_lines_in_the_same_column_bucket(tmp_path):
+    blocks = _gap_blocks(tmp_path, _line('left', 10, 20) + _line('right', 60, 45))
+    assert [(b['HPOS'], b['WIDTH']) for b in blocks] == [('10', '30'), ('60', '30')]
+
+
+def test_fill_gaps_rejoins_overlapping_runs_in_reading_order(tmp_path):
+    blocks = _gap_blocks(tmp_path, (
+        _line('first', 10, 20)
+        + _line('side', 60, 15)
+        + _line('below', 10, 65)
+        + _line('revisit', 60, 20)
+        + _line('last', 10, 350)
+    ))
+
+    # Revisiting 'side' also puts 'first' inside the combined bounds.
+    assert [[s['CONTENT'] for s in b.find_all('String')] for b in blocks] == [
+        ['first', 'side', 'below', 'revisit'], ['last']
+    ]
+    assert [(b['VPOS'], b['HEIGHT']) for b in blocks] == [('15', '70'), ('350', '20')]
 
 
 def test_sanitize_string_content(tmp_path):
