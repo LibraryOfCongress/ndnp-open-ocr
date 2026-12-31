@@ -372,10 +372,48 @@ class AltoProcessor:
                 block_index.append((b, bb))
         logger.info(f"[fill_gaps] composite TextBlocks={len(block_index)} (for placement)")
 
-        # Append to an overlapping block; otherwise group orphan lines into
-        # new per-column blocks so one block never balloons across columns.
+        def _union_boxes(a, b):
+            return min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
+
+        def _set_box(block, box):
+            x1, y1, x2, y2 = box
+            block.set("HPOS", str(x1))
+            block.set("VPOS", str(y1))
+            block.set("WIDTH", str(max(1, x2 - x1)))
+            block.set("HEIGHT", str(max(1, y2 - y1)))
+
+        def _can_extend_run(box, line_box):
+            # Keep nearby lines together without spanning unrelated articles.
+            x1, y1, x2, y2 = line_box
+            bx1, by1, bx2, by2 = box
+            if x1 >= bx2 or bx1 >= x2:
+                return False
+            if max(y1 - by2, by1 - y2) > max(typical_h, y2 - y1):
+                return False
+            merged = _union_boxes(box, line_box)
+            return not any(_intersect(merged, bb, eps_touch) for _, bb in block_index)
+
         x_tol = max(int(page_w * 0.06), 100)
-        col_blocks = {}
+        # Each run holds its bounds and its lines in source order.
+        col_runs = defaultdict(list)
+
+        def _add_gap_line(box, line):
+            runs = col_runs[box[0] // x_tol]
+            lines = []
+            if runs and _can_extend_run(runs[-1][0], box):
+                prev, lines = runs.pop()
+                box = _union_boxes(prev, box)
+            lines.append(line)
+
+            # OCR can revisit an earlier run. Rejoin it and the intervening
+            # lines to preserve reading order without creating a new overlap.
+            while any(_intersect(box, prev) for prev, _ in runs):
+                prev, prior_lines = runs.pop()
+                prior_lines.extend(lines)
+                lines = prior_lines
+                box = _union_boxes(prev, box)
+            runs.append((box, lines))
+
         appended_lines = 0
         appended_strings = 0
 
@@ -385,22 +423,11 @@ class AltoProcessor:
                 if _intersect(lb, bb, eps_touch):
                     target_block = b_el
                     break
-            if target_block is None:
-                col = lb[0] // x_tol
-                target_block = col_blocks.get(col)
-                if target_block is None:
-                    x1, y1, x2, y2 = lb
-                    target_block = col_blocks[col] = ET.SubElement(ps, f"{{{NS['alto']}}}TextBlock", {
-                        "HPOS": str(x1),
-                        "VPOS": str(y1),
-                        "WIDTH": str(max(1, x2 - x1)),
-                        "HEIGHT": str(max(1, y2 - y1)),
-                    })
 
-            # Create a new TextLine under target_block
+            # Create a new TextLine
             x1,y1,x2,y2 = lb
             line_attrs = {"HPOS":str(x1), "VPOS":str(y1), "WIDTH":str(x2-x1), "HEIGHT":str(y2-y1)}
-            new_line = ET.SubElement(target_block, f"{{{NS['alto']}}}TextLine", line_attrs)
+            new_line = ET.Element(f"{{{NS['alto']}}}TextLine", line_attrs)
 
             # Walk src_line in document order to preserve <SP>s between
             # adjacent kept Strings. Buffer each SP and emit only when the
@@ -430,24 +457,27 @@ class AltoProcessor:
                     prev_sp = child
             appended_lines += 1
 
+            if target_block is None:
+                _add_gap_line(lb, new_line)
+                continue
+            target_block.append(new_line)
+
             # Ensure target_block has HPOS/VPOS/WIDTH/HEIGHT and expand to include this line
             try:
                 bx = int(target_block.get("HPOS", 0)); by = int(target_block.get("VPOS", 0))
                 bw = int(target_block.get("WIDTH", 0)); bh = int(target_block.get("HEIGHT", 0))
             except Exception:
                 bx = by = bw = bh = 0
-            if bw == 0 or bh == 0:
-                target_block.set("HPOS", str(x1))
-                target_block.set("VPOS", str(y1))
-                target_block.set("WIDTH", str(max(1, x2 - x1)))
-                target_block.set("HEIGHT", str(max(1, y2 - y1)))
-            else:
-                nx1, ny1 = min(bx, x1), min(by, y1)
-                nx2, ny2 = max(bx + bw, x2), max(by + bh, y2)
-                target_block.set("HPOS", str(nx1))
-                target_block.set("VPOS", str(ny1))
-                target_block.set("WIDTH", str(max(1, nx2 - nx1)))
-                target_block.set("HEIGHT", str(max(1, ny2 - ny1)))
+            if bw and bh:
+                lb = _union_boxes(lb, (bx, by, bx + bw, by + bh))
+            _set_box(target_block, lb)
+
+        # Emit all the runs of a column before moving on to the next.
+        for runs in col_runs.values():
+            for box, lines in runs:
+                block = ET.SubElement(ps, f"{{{NS['alto']}}}TextBlock")
+                _set_box(block, box)
+                block.extend(lines)
 
         logger.info(f"[fill_gaps] appended_lines={appended_lines} appended_strings={appended_strings}")
 
